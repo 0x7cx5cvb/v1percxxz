@@ -20,7 +20,7 @@ jobs:
       - name: Package
         run: |
           mkdir -p out/zygisk
-          cp -r META-INF module.prop service.sh activate_skin_unlock.sh deactivate_skin_unlock.sh README.md out/
+          cp -r META-INF module.prop activate_skin_unlock.sh deactivate_skin_unlock.sh README.md out/
           cp libs/arm64-v8a/libcodm_skin.so out/zygisk/arm64-v8a.so
           cd out && zip -r9 ../CODM_Skin_Unlock_Zygisk_dump.zip .
       - uses: actions/upload-artifact@v4

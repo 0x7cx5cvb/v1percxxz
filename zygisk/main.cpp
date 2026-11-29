@@ -56,9 +56,11 @@ constexpr uintptr_t OFF_HELPER_DO_CHANGE = 0x6F00250; // WeaponSkinHelper.DoChan
 
 static const char* FLAG_PATH = "/data/local/tmp/codm_skin_unlock.enabled"; // optional off-switch
 static const char* PREF_PATH = "/data/local/tmp/codm_skin_pref_id"; // optional forced skin id
+static const char* STAGE_PATH = "/data/local/tmp/codm_skin_stage.txt"; // breadcrumb, survives a crash
 
 static uintptr_t g_il2cpp = 0;
 static bool g_enabled = false;
+static bool g_target = false; // set in preAppSpecialize, read after specialize
 static uint32_t g_pref_skin = 0; // 0 = don't override id, only keep ownership path
 
 static uint8_t tramp_find[64]  __attribute__((aligned(16)));
@@ -179,6 +181,45 @@ static bool hook_arm64(uintptr_t target, void* replace, void** original, uint8_t
     return true;
 }
 
+// breadcrumb trail: if the device black-screens, this file's last line says
+// which stage died. read it after removing the module.
+static void stage(const char* s) {
+    int fd = open(STAGE_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    char buf[96];
+    int n = snprintf(buf, sizeof(buf), "%d %s\n", (int)getpid(), s);
+    if (n > 0) write(fd, buf, (size_t)n);
+    close(fd);
+}
+
+// runs at .so load in every process the module is mapped into — proves
+// whether the lib itself survives load before any of our code is called
+__attribute__((constructor))
+static void on_load() {
+    stage("lib-loaded");
+}
+
+// exact package roots only — no bare substrings, so a random system
+// process can never be mistaken for the game
+static bool is_target(const char* n) {
+    if (!n) return false;
+    return !strncmp(n, "com.activision.callofduty", 25)
+        || !strncmp(n, "com.garena.game.codm", 20)
+        || !strncmp(n, "com.vng.codmvn", 14)
+        || !strncmp(n, "com.tencent.tmgp.cod", 20);
+}
+
+// second opinion from the kernel before patching anything
+static bool am_i_game() {
+    int fd = open("/proc/self/cmdline", O_RDONLY);
+    if (fd < 0) return false;
+    char buf[128] = {};
+    int n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    return is_target(buf);
+}
+
 static int phdr_cb(struct dl_phdr_info* info, size_t, void* data) {
     if (info->dlpi_name && strstr(info->dlpi_name, "libil2cpp.so")) {
         *(uintptr_t*)data = (uintptr_t)info->dlpi_addr;
@@ -239,13 +280,17 @@ static void install_hooks() {
 // libil2cpp is not loaded yet when postAppSpecialize runs — the old 6s spin
 // expired before the game ever started and no hook got installed.
 static void* installer(void*) {
+    stage("waiting-il2cpp");
     for (int i = 0; i < 600 && !g_il2cpp; ++i) { // up to 90s
         g_il2cpp = find_il2cpp();
         if (!g_il2cpp) usleep(150000);
     }
-    if (!g_il2cpp) { LOGE("libil2cpp not found"); return nullptr; }
+    if (!g_il2cpp) { LOGE("libil2cpp not found"); stage("no-il2cpp"); return nullptr; }
+    if (!am_i_game()) { stage("cmdline-mismatch"); return nullptr; }
     LOGI("libil2cpp @ %p", (void*)g_il2cpp);
+    stage("installing-hooks");
     install_hooks();
+    stage("hooks-done");
     return nullptr;
 }
 
@@ -258,17 +303,23 @@ public:
         api_ = api; env_ = env;
     }
     void preAppSpecialize(AppSpecializeArgs* args) override {
+        g_target = false;
         const char* name = env_->GetStringUTFChars(args->nice_name, nullptr);
-        bool target = false;
         if (name) {
-            target = strstr(name, "callofduty") || strstr(name, "codm") ||
-                     strstr(name, "activision") || strstr(name, "garena") || strstr(name, "vng");
+            g_target = is_target(name);
             env_->ReleaseStringUTFChars(args->nice_name, name);
         }
-        if (!target) api_->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
-        else LOGI("CODM process detected");
+        // no DLCLOSE: it is a known crash vector in some zygisk implementations
+        // during early boot. cost is one idle mapped lib in non-target processes;
+        // postAppSpecialize does zero work there.
+        if (g_target) {
+            LOGI("CODM process detected");
+            stage("pre-target");
+        }
     }
     void postAppSpecialize(const AppSpecializeArgs*) override {
+        if (!g_target) return; // non-target: no file I/O, no threads, nothing
+        stage("post-target");
         g_enabled = flag_on();
         g_pref_skin = load_pref();
         LOGI("enabled=%d pref_skin=%u", g_enabled ? 1 : 0, g_pref_skin);
