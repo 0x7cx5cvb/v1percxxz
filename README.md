@@ -34,11 +34,20 @@ or push and let GitHub Actions run it (`.github/workflows/build.yml`).
 Zip layout: `zygisk/arm64-v8a.so` + `module.prop` + `META-INF/`.
 
 ## Black screen / boot issue
-The module writes a breadcrumb trail to `/data/local/tmp/codm_skin_stage.txt`.
+The module writes a breadcrumb trail to `/storage/emulated/0/Android/data/<pkg>/files/codm_skin_stage.txt`
+(the game's own files dir, app-writable and adb-readable). The old path
+`/data/local/tmp/codm_skin_stage.txt` is no longer used because the game
+uid cannot write there after specialize.
 If the device black-screens at the logo: remove the module, boot, then read that
 file — the last line names the stage that died (`lib-loaded`, `pre-target`,
-`post-target`, `waiting-il2cpp`, `installing-hooks`, `hooks-done`).
+`post-target`, `waiting-runtime`, `installing-hooks`, `hooks-done`).
 `adb logcat -b crash` during the black screen also has it.
+
+Note: this build merges the il2cpp runtime into `libunity.so` (there is no
+`libil2cpp.so` on disk). Target selection prefers `libil2cpp.so` when a split
+build ships one, else falls back to `libunity.so`. Some peeked RVAs landed
+mid-function in `libunity.so`; the `looks_like_entry` guard skips those
+instead of patching.
 
 ## Gotchas
 - Signatures on DoChange/Process are assumed from the 1.6.57 reference — dump strips parameter lists.

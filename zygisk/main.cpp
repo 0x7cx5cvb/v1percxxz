@@ -9,6 +9,10 @@
  *
  * libil2cpp loads AFTER specialization: hooks install from a background
  * thread that waits for it instead of spinning in postAppSpecialize.
+ *
+ * This build merges the il2cpp runtime into libunity.so (259MB) — there is
+ * no libil2cpp.so on disk. Target selection prefers libil2cpp.so when a
+ * split build ships one, else falls back to libunity.so.
  */
 
 #include <jni.h>
@@ -56,7 +60,10 @@ constexpr uintptr_t OFF_HELPER_DO_CHANGE = 0x6F00250; // WeaponSkinHelper.DoChan
 
 static const char* FLAG_PATH = "/data/local/tmp/codm_skin_unlock.enabled"; // optional off-switch
 static const char* PREF_PATH = "/data/local/tmp/codm_skin_pref_id"; // optional forced skin id
-static const char* STAGE_PATH = "/data/local/tmp/codm_skin_stage.txt"; // breadcrumb, survives a crash
+// breadcrumb path is per-process: zygote (root) writes to /data/local/tmp before
+// specialize; the game process (app uid) can't, so preAppSpecialize redirects
+// g_stage_path to the game's own external files dir (app-writable, adb-readable).
+static char g_stage_path[256] = "/data/local/tmp/codm_skin_stage.txt";
 
 static uintptr_t g_il2cpp = 0;
 static bool g_enabled = false;
@@ -181,10 +188,25 @@ static bool hook_arm64(uintptr_t target, void* replace, void** original, uint8_t
     return true;
 }
 
+// heuristic: a real function entry starts with a prologue (PACIASP, STP
+// X29/X30, SUB SP, MOV X29). Mid-function RVAs from a stale peek fail this
+// and are skipped instead of corrupting live code.
+static bool looks_like_entry(uintptr_t addr) {
+    if (!addr) return false;
+    uint32_t* p = (uint32_t*)addr;
+    uint32_t w0 = p[0];
+    if (w0 == 0xD503233Fu) return true;                 // PACIASP
+    if (w0 == 0x910003FDu) return true;                 // MOV X29, SP
+    if ((w0 & 0xFFC003FFu) == 0xA98003FDu) return true; // STP X29,X30,[SP,#imm]!
+    if ((w0 & 0xFFC003FFu) == 0xA90003FDu) return true; // STP X29,X30,[SP,#imm]
+    if ((w0 & 0xFFC003FFu) == 0xD10003FFu) return true; // SUB SP,SP,#imm
+    return false;
+}
+
 // breadcrumb trail: if the device black-screens, this file's last line says
 // which stage died. read it after removing the module.
 static void stage(const char* s) {
-    int fd = open(STAGE_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int fd = open(g_stage_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) return;
     char buf[96];
     int n = snprintf(buf, sizeof(buf), "%d %s\n", (int)getpid(), s);
@@ -220,17 +242,24 @@ static bool am_i_game() {
     return is_target(buf);
 }
 
+// this build merges the il2cpp runtime into libunity.so (259MB); there is no
+// libil2cpp.so on disk. prefer libil2cpp when a split build ships one.
+struct LibSearch { uintptr_t il2cpp = 0; uintptr_t unity = 0; };
 static int phdr_cb(struct dl_phdr_info* info, size_t, void* data) {
-    if (info->dlpi_name && strstr(info->dlpi_name, "libil2cpp.so")) {
-        *(uintptr_t*)data = (uintptr_t)info->dlpi_addr;
-        return 1;
+    auto* s = (LibSearch*)data;
+    if (!info->dlpi_name) return 0;
+    if (!s->il2cpp && strstr(info->dlpi_name, "libil2cpp.so")) {
+        s->il2cpp = (uintptr_t)info->dlpi_addr;
+        return 1; // preferred target found, stop iterating
     }
+    if (!s->unity && strstr(info->dlpi_name, "libunity.so"))
+        s->unity = (uintptr_t)info->dlpi_addr;
     return 0;
 }
-static uintptr_t find_il2cpp() {
-    uintptr_t base = 0;
-    dl_iterate_phdr(phdr_cb, &base);
-    return base;
+static uintptr_t find_game_lib() {
+    LibSearch s{};
+    dl_iterate_phdr(phdr_cb, &s);
+    return s.il2cpp ? s.il2cpp : s.unity;
 }
 
 struct Gate { uintptr_t off; const char* name; };
@@ -253,22 +282,36 @@ static const Gate GATES[] = {
 static void install_hooks() {
     orig_Add = (Add_fn)(g_il2cpp + OFF_ADD_FROM_ITEM_ID);
 
-    if (hook_arm64(g_il2cpp + OFF_FIND, (void*)hooked_Find, (void**)&orig_Find, tramp_find))
+    if (!looks_like_entry(g_il2cpp + OFF_FIND)) {
+        LOGE("Find hook SKIPPED: not a function entry (0x%lx)", (unsigned long)(g_il2cpp + OFF_FIND));
+    } else if (hook_arm64(g_il2cpp + OFF_FIND, (void*)hooked_Find, (void**)&orig_Find, tramp_find))
         LOGI("Find hooked");
     else
         LOGE("Find hook FAILED");
 
-    if (hook_arm64(g_il2cpp + OFF_DO_CHANGE, (void*)hooked_DoChange, (void**)&orig_DoChange, tramp_do))
+    if (!looks_like_entry(g_il2cpp + OFF_DO_CHANGE)) {
+        LOGE("DoChange hook SKIPPED: not a function entry (0x%lx)", (unsigned long)(g_il2cpp + OFF_DO_CHANGE));
+    } else if (hook_arm64(g_il2cpp + OFF_DO_CHANGE, (void*)hooked_DoChange, (void**)&orig_DoChange, tramp_do))
         LOGI("DoChange hooked (local visual)");
-    else if (hook_arm64(g_il2cpp + OFF_HELPER_DO_CHANGE, (void*)hooked_HDoChange,
+    else if (looks_like_entry(g_il2cpp + OFF_HELPER_DO_CHANGE) &&
+             hook_arm64(g_il2cpp + OFF_HELPER_DO_CHANGE, (void*)hooked_HDoChange,
                         (void**)&orig_HDoChange, tramp_hdo))
         LOGI("DoChange hooked via WeaponSkinHelper fallback");
+    else
+        LOGE("DoChange hook FAILED");
 
-    if (hook_arm64(g_il2cpp + OFF_PROCESS, (void*)hooked_Process, (void**)&orig_Process, tramp_proc))
+    if (!looks_like_entry(g_il2cpp + OFF_PROCESS)) {
+        LOGE("Process hook SKIPPED: not a function entry (0x%lx)", (unsigned long)(g_il2cpp + OFF_PROCESS));
+    } else if (hook_arm64(g_il2cpp + OFF_PROCESS, (void*)hooked_Process, (void**)&orig_Process, tramp_proc))
         LOGI("Process hooked (local visual)");
 
     int ok = 0;
     for (int i = 0; i < (int)(sizeof(GATES) / sizeof(GATES[0])); ++i) {
+        if (!looks_like_entry(g_il2cpp + GATES[i].off)) {
+            LOGE("gate SKIPPED (not entry): %s (0x%lx)", GATES[i].name,
+                 (unsigned long)(g_il2cpp + GATES[i].off));
+            continue;
+        }
         if (hook_arm64(g_il2cpp + GATES[i].off, (void*)hooked_true, nullptr, tramp_gate[i]))
             ++ok;
         else
@@ -280,14 +323,14 @@ static void install_hooks() {
 // libil2cpp is not loaded yet when postAppSpecialize runs — the old 6s spin
 // expired before the game ever started and no hook got installed.
 static void* installer(void*) {
-    stage("waiting-il2cpp");
+    stage("waiting-runtime");
     for (int i = 0; i < 600 && !g_il2cpp; ++i) { // up to 90s
-        g_il2cpp = find_il2cpp();
+        g_il2cpp = find_game_lib();
         if (!g_il2cpp) usleep(150000);
     }
-    if (!g_il2cpp) { LOGE("libil2cpp not found"); stage("no-il2cpp"); return nullptr; }
+    if (!g_il2cpp) { LOGE("runtime lib not found"); stage("no-runtime"); return nullptr; }
     if (!am_i_game()) { stage("cmdline-mismatch"); return nullptr; }
-    LOGI("libil2cpp @ %p", (void*)g_il2cpp);
+    LOGI("runtime lib @ %p", (void*)g_il2cpp);
     stage("installing-hooks");
     install_hooks();
     stage("hooks-done");
@@ -314,6 +357,11 @@ public:
         // postAppSpecialize does zero work there.
         if (g_target) {
             LOGI("CODM process detected");
+            // switch breadcrumb to the game's own files dir — app-writable,
+            // survives the specialize uid drop so postAppSpecialize/installer
+            // can keep writing it.
+            if (name) snprintf(g_stage_path, sizeof(g_stage_path),
+                               "/storage/emulated/0/Android/data/%s/files/codm_skin_stage.txt", name);
             stage("pre-target");
         }
     }
