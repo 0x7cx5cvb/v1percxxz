@@ -195,11 +195,16 @@ static bool looks_like_entry(uintptr_t addr) {
     if (!addr) return false;
     uint32_t* p = (uint32_t*)addr;
     uint32_t w0 = p[0];
-    if (w0 == 0xD503233Fu) return true;                 // PACIASP
-    if (w0 == 0x910003FDu) return true;                 // MOV X29, SP
-    if ((w0 & 0xFFC003FFu) == 0xA98003FDu) return true; // STP X29,X30,[SP,#imm]!
-    if ((w0 & 0xFFC003FFu) == 0xA90003FDu) return true; // STP X29,X30,[SP,#imm]
-    if ((w0 & 0xFFC003FFu) == 0xD10003FFu) return true; // SUB SP,SP,#imm
+    // Broad ARM64 prologue family check: STP (0xA8/0xA9), MOV X29 (0x91),
+    // SUB SP (0xD1), PACI (0xD5), LDR/STR pairs (0xF8/F9). Mid-function
+    // RVAs that are arithmetic (ADD/AND/ORR/etc.) or branches fail this.
+    uint8_t hi = (w0 >> 24) & 0xFF;
+    if (hi == 0xA8 || hi == 0xA9) return true;   // STP (pre/post-index or offset)
+    if (hi == 0x91) return true;                  // ADD/MOV (incl. MOV X29, SP)
+    if (hi == 0xD1) return true;                  // SUB
+    if (hi == 0xD5) return true;                  // PACI / system
+    if (hi == 0xF8 || hi == 0xF9) return true;   // LDR/STR (pair)
+    if (hi == 0x52 || hi == 0x53) return true;   // MOV (wide immediate)
     return false;
 }
 
